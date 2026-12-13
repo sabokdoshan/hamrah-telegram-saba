@@ -1,0 +1,87 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.0'
+          channel: 'stable'
+
+      - name: Bootstrap & Build Release APK
+        run: |
+          if [ -d "flutter_app" ]; then SRC="flutter_app"; else SRC="."; fi
+          flutter create --platforms=android --org ir.hamrah --project-name hamrah_telegram _build_tmp
+          rm -rf _build_tmp/lib
+          cp -r "$SRC/lib" _build_tmp/lib
+          cp "$SRC/pubspec.yaml" _build_tmp/pubspec.yaml
+          cp "$SRC/android/app/src/main/AndroidManifest.xml" _build_tmp/android/app/src/main/AndroidManifest.xml
+          rm -rf _build_tmp/android/app/src/main/kotlin/*
+          cp -r "$SRC/android/app/src/main/kotlin/"* _build_tmp/android/app/src/main/kotlin/
+          cp "$SRC/android/app/proguard-rules.pro" _build_tmp/android/app/proguard-rules.pro || true
+
+          python3 - <<'PY'
+          import pathlib, re
+          kt = pathlib.Path("_build_tmp/android/app/src/main/kotlin/ir/hamrah/telegram/ProxyForegroundService.kt")
+          if kt.exists():
+              txt = kt.read_text()
+              if "readNBytes" in txt and "fun readExactBytes" not in txt:
+                  txt = txt.replace("inp.readNBytes(", "readExactBytes(inp, ")
+                  helper = """
+    private fun readExactBytes(inp: InputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val read = inp.read(buf, offset, count - offset)
+            if (read == -1) throw IllegalStateException("Unexpected EOF")
+            offset += read
+        }
+        return buf
+    }
+"""
+                  txt = txt.replace("private fun registerNetworkWatcher()", helper + "\n    private fun registerNetworkWatcher()")
+                  kt.write_text(txt)
+          adv = pathlib.Path("_build_tmp/lib/screens/advanced_settings_screen.dart")
+          if adv.exists():
+              adv.write_text(adv.read_text().replace("capture.barcodes.firstOrNull?.rawValue", "capture.barcodes.isNotEmpty ? capture.barcodes.first.rawValue : null"))
+
+          for name in ["_build_tmp/android/app/build.gradle.kts", "_build_tmp/android/app/build.gradle"]:
+              p = pathlib.Path(name)
+              if p.exists():
+                  txt = p.read_text()
+                  txt = re.sub(r"minSdk\s*=?\s*flutter\.minSdkVersion", "minSdk = 24" if name.endswith(".kts") else "minSdkVersion 24", txt)
+                  txt = re.sub(r"compileSdk\s*=?\s*flutter\.compileSdkVersion", "compileSdk = 35" if name.endswith(".kts") else "compileSdkVersion 35", txt)
+                  txt = re.sub(r"targetSdk\s*=?\s*flutter\.targetSdkVersion", "targetSdk = 35" if name.endswith(".kts") else "targetSdkVersion 35", txt)
+                  dep = '\ndependencies {\n    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")\n}\n'
+                  if "kotlinx-coroutines-android" not in txt:
+                      txt += dep
+                  p.write_text(txt)
+          PY
+
+          mkdir -p _build_tmp/assets/fonts
+          curl -L -o _build_tmp/assets/fonts/Vazirmatn-Regular.ttf https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Regular.ttf
+          curl -L -o _build_tmp/assets/fonts/Vazirmatn-Bold.ttf https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Bold.ttf
+          curl -L -o _build_tmp/assets/fonts/Vazirmatn-ExtraBold.ttf https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-ExtraBold.ttf
+
+          cd _build_tmp
+          flutter pub get
+          flutter build apk --release
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hamrah-telegram-saba-rasaneh-apk
+          path: _build_tmp/build/app/outputs/flutter-apk/app-release.apk
