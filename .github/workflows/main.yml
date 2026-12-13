@@ -18,7 +18,7 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.27.0'
+          flutter-version: '3.29.3'
           channel: 'stable'
 
       - name: Bootstrap & Build Release APK
@@ -63,6 +63,13 @@ jobs:
               let adv = fs.readFileSync(advPath, "utf8");
               adv = adv.replace("capture.barcodes.firstOrNull?.rawValue", "capture.barcodes.isNotEmpty ? capture.barcodes.first.rawValue : null");
               fs.writeFileSync(advPath, adv);
+            }
+            for (const sPath of ["_build_tmp/android/settings.gradle.kts", "_build_tmp/android/settings.gradle"]) {
+              if (fs.existsSync(sPath)) {
+                let s = fs.readFileSync(sPath, "utf8");
+                s = s.replace(/(org\.jetbrains\.kotlin\.android["\x27\)\s]+version\s+["\x27])[^"\x27]+(["\x27])/g, "$12.1.0$2");
+                fs.writeFileSync(sPath, s);
+              }
             }
             for (const gPath of ["_build_tmp/android/app/build.gradle.kts", "_build_tmp/android/app/build.gradle"]) {
               if (fs.existsSync(gPath)) {
