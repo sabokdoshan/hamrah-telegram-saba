@@ -1,0 +1,3 @@
+-keep class ir.hamrah.telegram.** { *; }
+-keepclassmembers class ir.hamrah.telegram.** { *; }
+-dontwarn kotlinx.coroutines.**
