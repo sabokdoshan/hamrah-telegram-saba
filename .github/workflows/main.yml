@@ -71,10 +71,18 @@ jobs:
                 fs.writeFileSync(sPath, s);
               }
             }
+            const mfPath = "_build_tmp/android/app/src/main/AndroidManifest.xml";
+            if (fs.existsSync(mfPath)) {
+              let mf = fs.readFileSync(mfPath, "utf8");
+              mf = mf.replace("android:name=\".MainActivity\"", "android:name=\"ir.hamrah.telegram.MainActivity\"");
+              mf = mf.replace("android:name=\".ProxyForegroundService\"", "android:name=\"ir.hamrah.telegram.ProxyForegroundService\"");
+              fs.writeFileSync(mfPath, mf);
+            }
             for (const gPath of ["_build_tmp/android/app/build.gradle.kts", "_build_tmp/android/app/build.gradle"]) {
               if (fs.existsSync(gPath)) {
                 const isKts = gPath.endsWith(".kts");
                 let g = fs.readFileSync(gPath, "utf8");
+                g = g.replace(/ir\.hamrah\.hamrah_telegram/g, "ir.hamrah.telegram");
                 g = g.replace(/minSdk\s*=?\s*flutter\.minSdkVersion/g, isKts ? "minSdk = 24" : "minSdkVersion 24");
                 g = g.replace(/compileSdk\s*=?\s*flutter\.compileSdkVersion/g, isKts ? "compileSdk = 35" : "compileSdkVersion 35");
                 g = g.replace(/targetSdk\s*=?\s*flutter\.targetSdkVersion/g, isKts ? "targetSdk = 35" : "targetSdkVersion 35");
