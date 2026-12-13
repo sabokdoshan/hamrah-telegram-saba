@@ -33,43 +33,51 @@ jobs:
           cp -r "$SRC/android/app/src/main/kotlin/"* _build_tmp/android/app/src/main/kotlin/
           cp "$SRC/android/app/proguard-rules.pro" _build_tmp/android/app/proguard-rules.pro || true
 
-          python3 - <<'PY'
-          import pathlib, re
-          kt = pathlib.Path("_build_tmp/android/app/src/main/kotlin/ir/hamrah/telegram/ProxyForegroundService.kt")
-          if kt.exists():
-              txt = kt.read_text()
-              if "readNBytes" in txt and "fun readExactBytes" not in txt:
-                  txt = txt.replace("inp.readNBytes(", "readExactBytes(inp, ")
-                  helper = """
-    private fun readExactBytes(inp: InputStream, count: Int): ByteArray {
-        val buf = ByteArray(count)
-        var offset = 0
-        while (offset < count) {
-            val read = inp.read(buf, offset, count - offset)
-            if (read == -1) throw IllegalStateException("Unexpected EOF")
-            offset += read
-        }
-        return buf
-    }
-"""
-                  txt = txt.replace("private fun registerNetworkWatcher()", helper + "\n    private fun registerNetworkWatcher()")
-                  kt.write_text(txt)
-          adv = pathlib.Path("_build_tmp/lib/screens/advanced_settings_screen.dart")
-          if adv.exists():
-              adv.write_text(adv.read_text().replace("capture.barcodes.firstOrNull?.rawValue", "capture.barcodes.isNotEmpty ? capture.barcodes.first.rawValue : null"))
-
-          for name in ["_build_tmp/android/app/build.gradle.kts", "_build_tmp/android/app/build.gradle"]:
-              p = pathlib.Path(name)
-              if p.exists():
-                  txt = p.read_text()
-                  txt = re.sub(r"minSdk\s*=?\s*flutter\.minSdkVersion", "minSdk = 24" if name.endswith(".kts") else "minSdkVersion 24", txt)
-                  txt = re.sub(r"compileSdk\s*=?\s*flutter\.compileSdkVersion", "compileSdk = 35" if name.endswith(".kts") else "compileSdkVersion 35", txt)
-                  txt = re.sub(r"targetSdk\s*=?\s*flutter\.targetSdkVersion", "targetSdk = 35" if name.endswith(".kts") else "targetSdkVersion 35", txt)
-                  dep = '\ndependencies {\n    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")\n}\n'
-                  if "kotlinx-coroutines-android" not in txt:
-                      txt += dep
-                  p.write_text(txt)
-          PY
+          node -e '
+            const fs = require("fs");
+            const ktPath = "_build_tmp/android/app/src/main/kotlin/ir/hamrah/telegram/ProxyForegroundService.kt";
+            if (fs.existsSync(ktPath)) {
+              let txt = fs.readFileSync(ktPath, "utf8");
+              if (txt.includes("readNBytes") && !txt.includes("fun readExactBytes")) {
+                txt = txt.replaceAll("inp.readNBytes(", "readExactBytes(inp, ");
+                const helper = [
+                  "",
+                  "    private fun readExactBytes(inp: InputStream, count: Int): ByteArray {",
+                  "        val buf = ByteArray(count)",
+                  "        var offset = 0",
+                  "        while (offset < count) {",
+                  "            val read = inp.read(buf, offset, count - offset)",
+                  "            if (read == -1) throw IllegalStateException(\"Unexpected EOF\")",
+                  "            offset += read",
+                  "        }",
+                  "        return buf",
+                  "    }",
+                  ""
+                ].join("\n");
+                txt = txt.replace("private fun registerNetworkWatcher()", helper + "\n    private fun registerNetworkWatcher()");
+                fs.writeFileSync(ktPath, txt);
+              }
+            }
+            const advPath = "_build_tmp/lib/screens/advanced_settings_screen.dart";
+            if (fs.existsSync(advPath)) {
+              let adv = fs.readFileSync(advPath, "utf8");
+              adv = adv.replace("capture.barcodes.firstOrNull?.rawValue", "capture.barcodes.isNotEmpty ? capture.barcodes.first.rawValue : null");
+              fs.writeFileSync(advPath, adv);
+            }
+            for (const gPath of ["_build_tmp/android/app/build.gradle.kts", "_build_tmp/android/app/build.gradle"]) {
+              if (fs.existsSync(gPath)) {
+                const isKts = gPath.endsWith(".kts");
+                let g = fs.readFileSync(gPath, "utf8");
+                g = g.replace(/minSdk\s*=?\s*flutter\.minSdkVersion/g, isKts ? "minSdk = 24" : "minSdkVersion 24");
+                g = g.replace(/compileSdk\s*=?\s*flutter\.compileSdkVersion/g, isKts ? "compileSdk = 35" : "compileSdkVersion 35");
+                g = g.replace(/targetSdk\s*=?\s*flutter\.targetSdkVersion/g, isKts ? "targetSdk = 35" : "targetSdkVersion 35");
+                if (!g.includes("kotlinx-coroutines-android")) {
+                  g += "\ndependencies {\n    implementation(\"org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3\")\n}\n";
+                }
+                fs.writeFileSync(gPath, g);
+              }
+            }
+          '
 
           mkdir -p _build_tmp/assets/fonts
           curl -L -o _build_tmp/assets/fonts/Vazirmatn-Regular.ttf https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Regular.ttf
