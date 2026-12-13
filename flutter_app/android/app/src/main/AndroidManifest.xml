@@ -30,7 +30,7 @@
         android:supportsRtl="true">
 
         <activity
-            android:name=".MainActivity"
+            android:name="ir.hamrah.telegram.MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:theme="@style/LaunchTheme"
@@ -47,7 +47,7 @@
         </activity>
 
         <service
-            android:name=".ProxyForegroundService"
+            android:name="ir.hamrah.telegram.ProxyForegroundService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="specialUse">

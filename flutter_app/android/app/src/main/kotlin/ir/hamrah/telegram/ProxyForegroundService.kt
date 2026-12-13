@@ -31,6 +31,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.URI
 import java.nio.ByteBuffer
 import java.security.SecureRandom
@@ -135,21 +136,33 @@ class ProxyForegroundService : Service() {
     }
 
     private fun launchProxyLoop() {
-        broadcastStatus("connecting", "در حال بررسی بهترین مسیر به کلادفلر...", -1)
+        broadcastStatus("connecting", "در حال تست واقعی مسیر کلادفلر و وب‌سوکت...", -1)
+        scope.launch {
+            startLocalSocksServer()
+        }
         scope.launch {
             selectFastestCleanIp()
-            startLocalSocksServer()
         }
 
         monitorJob?.cancel()
         monitorJob = scope.launch {
+            var consecutiveFailures = 0
             while (isActive && running.get()) {
-                val latency = testWorkerEdgeHealth()
+                val (latency, errMsg) = testWorkerEdgeHealth()
                 if (latency > 0) {
+                    consecutiveFailures = 0
                     updateNotification("متصل به تلگرام · مسیر پایدار")
                     broadcastStatus("connected", "وصل شد! سرعت عالی و آماده است", latency)
                 } else {
-                    broadcastStatus("reconnecting", "تغییر مسیر خودکار برای جلوگیری از قطعی...", -1)
+                    consecutiveFailures++
+                    if (errMsg.contains("تنظیم نشده") || errMsg.contains("کلید امنیتی")) {
+                        broadcastStatus("error", errMsg, -1)
+                        updateNotification("نیاز به تنظیم ورکر کلادفلر")
+                    } else if (consecutiveFailures >= 3) {
+                        broadcastStatus("error", errMsg, -1)
+                    } else {
+                        broadcastStatus("reconnecting", "تغییر مسیر خودکار برای جلوگیری از قطعی...", -1)
+                    }
                     failoverNextRoute()
                 }
                 delay(heartbeatSeconds * 1000L)
@@ -178,31 +191,51 @@ class ProxyForegroundService : Service() {
         }
     }
 
-    private fun testWorkerEdgeHealth(): Int {
-        if (activeIp.isEmpty() || activeWorkerUrl.isEmpty()) return -1
+    private fun testWorkerEdgeHealth(): Pair<Int, String> {
+        if (activeWorkerUrl.isBlank() || activeWorkerUrl.contains("example.workers.dev")) {
+            return -1 to "آدرس ورکر کلادفلر در تنظیمات ثبت نشده است"
+        }
+        if (activeIp.isEmpty()) {
+            return -1 to "آی‌پی تمیز در دسترس نیست"
+        }
         val startNs = System.nanoTime()
         return try {
             val uri = URI(activeWorkerUrl)
             val ssl = openCloudflareSocket(activeIp, uri.host)
             ssl.use { sock ->
-                val req = "GET /health HTTP/1.1\r\nHost: ${uri.host}\r\nConnection: close\r\n\r\n"
-                sock.outputStream.write(req.toByteArray())
-                sock.outputStream.flush()
-                val buf = ByteArray(256)
-                val read = sock.inputStream.read(buf)
-                if (read > 0) ((System.nanoTime() - startNs) / 1_000_000).toInt() else -1
+                sock.soTimeout = 5000
+                performWebSocketHandshake(sock, uri.host, activeToken)
+                sendWebSocketText(sock.outputStream, "PING")
+                val latency = ((System.nanoTime() - startNs) / 1_000_000).toInt().coerceAtLeast(1)
+                latency to "OK"
             }
-        } catch (_: Exception) {
-            -1
+        } catch (e: Exception) {
+            val msg = e.message ?: ""
+            when {
+                msg.contains("401") -> -1 to "کلید امنیتی (Token) با ورکر کلادفلر همخوانی ندارد"
+                msg.contains("Worker rejected") -> -1 to "ورکر کلادفلر کد رله را اجرا نمی‌کند (کد worker.js را بررسی کنید)"
+                else -> -1 to "مسیر کلادفلر در این شبکه پاسخ نداد"
+            }
         }
     }
 
     private fun openCloudflareSocket(ip: String, workerHost: String): SSLSocket {
+        if (fragmentEnabled) {
+            try {
+                return createSslSocketInternal(ip, workerHost, useFragment = true)
+            } catch (_: Exception) {
+                // Fallback to direct TLS socket if vendor Conscrypt rejects wrapper
+            }
+        }
+        return createSslSocketInternal(ip, workerHost, useFragment = false)
+    }
+
+    private fun createSslSocketInternal(ip: String, workerHost: String, useFragment: Boolean): SSLSocket {
         val raw = Socket()
-        raw.connect(InetSocketAddress(ip, 443), 3500)
+        raw.connect(InetSocketAddress(ip, 443), 4000)
         raw.tcpNoDelay = true
 
-        val targetStreamSocket = if (fragmentEnabled) {
+        val targetStreamSocket: Socket = if (useFragment) {
             FragmentedSocketWrapper(raw, fragmentLenMin, fragmentLenMax)
         } else {
             raw
@@ -213,7 +246,7 @@ class ProxyForegroundService : Service() {
         val params = ssl.sslParameters
         params.serverNames = listOf(SNIHostName(workerHost))
         ssl.sslParameters = params
-        ssl.soTimeout = 15000
+        ssl.soTimeout = 10000
         ssl.startHandshake()
         return ssl
     }
@@ -234,8 +267,11 @@ class ProxyForegroundService : Service() {
     }
 
     private fun handleSocksClient(client: Socket) {
+        var ssl: SSLSocket? = null
+        var pingJob: Job? = null
         try {
-            client.soTimeout = 30000
+            client.soTimeout = 15000
+            client.tcpNoDelay = true
             val input = client.getInputStream()
             val output = client.getOutputStream()
 
@@ -246,36 +282,36 @@ class ProxyForegroundService : Service() {
                 client.close()
                 return
             }
-            val methods = ByteArray(nMethods)
-            input.read(methods)
+            readExactBytes(input, nMethods)
             output.write(byteArrayOf(0x05, 0x00)) // No auth required locally
             output.flush()
 
             // SOCKS5 Request
-            val reqHead = ByteArray(4)
-            if (input.read(reqHead) < 4 || reqHead[1].toInt() != 0x01) {
+            val reqHead = readExactBytes(input, 4)
+            if (reqHead[1].toInt() != 0x01) {
                 client.close()
                 return
             }
 
             val atyp = reqHead[3].toInt() and 0xFF
-            var addrTypeByte: Byte = 1
+            val addrTypeByte: Byte
             val hostBytes: ByteArray
             when (atyp) {
                 0x01 -> {
-                    hostBytes = ByteArray(4)
-                    input.read(hostBytes)
+                    hostBytes = readExactBytes(input, 4)
                     addrTypeByte = 1
                 }
                 0x03 -> {
                     val len = input.read()
-                    hostBytes = ByteArray(len)
-                    input.read(hostBytes)
+                    if (len <= 0) {
+                        client.close()
+                        return
+                    }
+                    hostBytes = readExactBytes(input, len)
                     addrTypeByte = 2
                 }
                 0x04 -> {
-                    hostBytes = ByteArray(16)
-                    input.read(hostBytes)
+                    hostBytes = readExactBytes(input, 16)
                     addrTypeByte = 3
                 }
                 else -> {
@@ -284,17 +320,19 @@ class ProxyForegroundService : Service() {
                 }
             }
 
-            val portBytes = ByteArray(2)
-            input.read(portBytes)
+            val portBytes = readExactBytes(input, 2)
             val targetPort = ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
 
-            // Reply SOCKS5 success
-            output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-            output.flush()
+            if (activeWorkerUrl.isBlank() || activeWorkerUrl.contains("example.workers.dev")) {
+                output.write(byteArrayOf(0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                output.flush()
+                client.close()
+                return
+            }
 
-            // Open WebSocket tunnel through Cloudflare Clean IP to Worker
+            // Connect WebSocket tunnel through Cloudflare Clean IP to Worker FIRST
             val uri = URI(activeWorkerUrl)
-            val ssl = openCloudflareSocket(activeIp, uri.host)
+            ssl = openCloudflareSocket(activeIp, uri.host)
             performWebSocketHandshake(ssl, uri.host, activeToken)
 
             // Send initial target framing packet
@@ -306,29 +344,49 @@ class ProxyForegroundService : Service() {
             }.array()
             sendWebSocketBinary(ssl.outputStream, header)
 
-            // Bidirectional relay
+            // Reply SOCKS5 success AFTER tunnel is genuinely ready
+            output.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+            output.flush()
+
+            // Remove short handshake timeout so long-lived Telegram sockets don't drop
+            client.soTimeout = 0
+            ssl.soTimeout = 0
+
+            val activeSsl = ssl
+            pingJob = scope.launch {
+                while (isActive && running.get()) {
+                    delay(20000L)
+                    try {
+                        sendWebSocketText(activeSsl.outputStream, "PING")
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+
             val upJob = scope.launch {
-                val buf = ByteArray(8192)
+                val buf = ByteArray(16384)
                 try {
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
-                        sendWebSocketBinary(ssl.outputStream, buf.copyOf(n))
+                        sendWebSocketBinary(activeSsl.outputStream, buf.copyOf(n))
                     }
                 } catch (_: Exception) {} finally {
-                    try { ssl.close() } catch (_: Exception) {}
+                    try { activeSsl.close() } catch (_: Exception) {}
                 }
             }
 
             try {
-                readWebSocketFrames(ssl.inputStream, output)
+                readWebSocketFrames(activeSsl.inputStream, activeSsl.outputStream, output)
             } catch (_: Exception) {} finally {
                 upJob.cancel()
-                try { client.close() } catch (_: Exception) {}
-                try { ssl.close() } catch (_: Exception) {}
             }
         } catch (_: Exception) {
+        } finally {
+            pingJob?.cancel()
             try { client.close() } catch (_: Exception) {}
+            try { ssl?.close() } catch (_: Exception) {}
         }
     }
 
@@ -355,20 +413,36 @@ class ProxyForegroundService : Service() {
             val b = inp.read()
             if (b == -1) throw IllegalStateException("WS handshake EOF")
             headerBuf.write(b)
-            val str = headerBuf.toString()
+            val str = headerBuf.toString("UTF-8")
             if (str.endsWith("\r\n\r\n")) break
             if (++prev > 4096) throw IllegalStateException("WS header too large")
         }
-        if (!headerBuf.toString().contains("101")) {
-            throw IllegalStateException("Worker rejected WebSocket upgrade")
+        val statusLine = headerBuf.toString("UTF-8").lineSequence().firstOrNull() ?: ""
+        if (statusLine.contains("401")) {
+            throw IllegalStateException("WS rejected 401 Unauthorized")
+        }
+        if (!statusLine.contains("101")) {
+            throw IllegalStateException("Worker rejected WebSocket upgrade: $statusLine")
         }
     }
 
+    private fun sendWebSocketText(out: OutputStream, text: String) {
+        sendWebSocketFrame(out, 0x81, text.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun sendWebSocketPong(out: OutputStream, payload: ByteArray) {
+        sendWebSocketFrame(out, 0x8A, payload)
+    }
+
     private fun sendWebSocketBinary(out: OutputStream, payload: ByteArray) {
+        sendWebSocketFrame(out, 0x82, payload)
+    }
+
+    private fun sendWebSocketFrame(out: OutputStream, firstByte: Int, payload: ByteArray) {
         val mask = ByteArray(4)
         SecureRandom().nextBytes(mask)
         val header = ByteArrayOutputStream()
-        header.write(0x82) // FIN + Binary frame
+        header.write(firstByte)
         when {
             payload.size <= 125 -> header.write(0x80 or payload.size)
             payload.size <= 65535 -> {
@@ -395,7 +469,7 @@ class ProxyForegroundService : Service() {
         }
     }
 
-    private fun readWebSocketFrames(inp: InputStream, clientOut: OutputStream) {
+    private fun readWebSocketFrames(inp: InputStream, wsOut: OutputStream, clientOut: OutputStream) {
         while (true) {
             val b1 = inp.read()
             if (b1 == -1) break
@@ -404,21 +478,37 @@ class ProxyForegroundService : Service() {
             val opcode = b1 and 0x0F
             var len = (b2 and 0x7F).toLong()
             if (len == 126L) {
-                len = (((inp.read() and 0xFF) shl 8) or (inp.read() and 0xFF)).toLong()
+                val ext = readExactBytes(inp, 2)
+                len = (((ext[0].toInt() and 0xFF) shl 8) or (ext[1].toInt() and 0xFF)).toLong()
             } else if (len == 127L) {
+                val ext = readExactBytes(inp, 8)
                 len = 0L
-                repeat(8) { len = (len shl 8) or (inp.read() and 0xFF).toLong() }
+                for (b in ext) len = (len shl 8) or (b.toInt() and 0xFF).toLong()
             }
             if ((b2 and 0x80) != 0) {
-                inp.readNBytes(4)
+                readExactBytes(inp, 4)
             }
-            val data = inp.readNBytes(len.toInt())
-            if (opcode == 0x08) break
-            if (opcode == 0x02 && data.isNotEmpty()) {
-                clientOut.write(data)
-                clientOut.flush()
+            val data = if (len > 0) readExactBytes(inp, len.toInt()) else ByteArray(0)
+            when (opcode) {
+                0x08 -> break
+                0x09 -> sendWebSocketPong(wsOut, data)
+                0x00, 0x02 -> if (data.isNotEmpty()) {
+                    clientOut.write(data)
+                    clientOut.flush()
+                }
             }
         }
+    }
+
+    private fun readExactBytes(inp: InputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val read = inp.read(buf, offset, count - offset)
+            if (read == -1) throw IllegalStateException("Unexpected EOF")
+            offset += read
+        }
+        return buf
     }
 
     private fun registerNetworkWatcher() {
@@ -431,7 +521,6 @@ class ProxyForegroundService : Service() {
                 if (running.get()) {
                     scope.launch {
                         selectFastestCleanIp()
-                        broadcastStatus("connected", "شبکه تغییر کرد، مسیر سریع مجدداً تنظیم شد", -1)
                     }
                 }
             }
@@ -522,7 +611,7 @@ private class FragmentedSocketWrapper(
         override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
         override fun write(b: ByteArray, off: Int, len: Int) {
             val out = delegate.getOutputStream()
-            if (!handshakeDone && len > minChunk && b[off].toInt() == 0x16) {
+            if (!handshakeDone && len > minChunk && (b[off].toInt() and 0xFF) == 0x16) {
                 var pos = 0
                 while (pos < len) {
                     val step = (minChunk + rng.nextInt((maxChunk - minChunk).coerceAtLeast(1))).coerceAtMost(len - pos)
@@ -544,5 +633,19 @@ private class FragmentedSocketWrapper(
     override fun close() = delegate.close()
     override fun isClosed(): Boolean = delegate.isClosed
     override fun isConnected(): Boolean = delegate.isConnected
+    override fun isBound(): Boolean = delegate.isBound
+    override fun getInetAddress(): InetAddress? = delegate.inetAddress
+    override fun getLocalAddress(): InetAddress = delegate.localAddress
+    override fun getPort(): Int = delegate.port
+    override fun getLocalPort(): Int = delegate.localPort
+    override fun getRemoteSocketAddress(): SocketAddress? = delegate.remoteSocketAddress
+    override fun getLocalSocketAddress(): SocketAddress? = delegate.localSocketAddress
     override fun setSoTimeout(timeout: Int) { delegate.soTimeout = timeout }
+    override fun getSoTimeout(): Int = delegate.soTimeout
+    override fun setTcpNoDelay(on: Boolean) { delegate.tcpNoDelay = on }
+    override fun getTcpNoDelay(): Boolean = delegate.tcpNoDelay
+    override fun setKeepAlive(on: Boolean) { delegate.keepAlive = on }
+    override fun getKeepAlive(): Boolean = delegate.keepAlive
+    override fun shutdownInput() = delegate.shutdownInput()
+    override fun shutdownOutput() = delegate.shutdownOutput()
 }

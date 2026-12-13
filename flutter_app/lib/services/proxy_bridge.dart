@@ -5,7 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/proxy_config.dart';
 
 class ProxyStatusEvent {
-  final String state; // disconnected | connecting | connected | reconnecting
+  final String state; // disconnected | connecting | connected | reconnecting | error
   final String message;
   final String activeIp;
   final int latencyMs;
@@ -21,7 +21,7 @@ class ProxyStatusEvent {
 class ProxyBridge {
   static const _method = MethodChannel('ir.hamrah.telegram/proxy');
   static const _events = EventChannel('ir.hamrah.telegram/events');
-  static const _prefsConfigKey = 'hamrah_saved_config_v1';
+  static const _prefsConfigKey = 'hamrah_saved_config_v2';
   static const _prefsOnboardedKey = 'hamrah_onboarded_v1';
 
   final FlutterTts _tts = FlutterTts();
@@ -44,10 +44,14 @@ class ProxyBridge {
     try {
       final map = jsonDecode(raw) as Map<String, dynamic>;
       final def = AppProxyConfig.defaults();
+      final loadedMt = (map['mtproto'] as List<dynamic>? ?? [])
+          .map((e) => MtprotoProxyItem.fromJson(e as Map<String, dynamic>))
+          .toList();
       return AppProxyConfig(
         appTitle: (map['appTitle'] ?? def.appTitle).toString(),
         brandHandle: (map['brandHandle'] ?? def.brandHandle).toString(),
         telegramChannelUrl: (map['telegramChannelUrl'] ?? def.telegramChannelUrl).toString(),
+        connectionMode: (map['connectionMode'] ?? def.connectionMode).toString(),
         localPort: (map['port'] as num?)?.toInt() ?? def.localPort,
         adminPin: (map['pin'] ?? def.adminPin).toString(),
         voiceGuidance: map['voice'] != false,
@@ -63,6 +67,7 @@ class ProxyBridge {
         cleanIps: (map['ips'] as List<dynamic>? ?? [])
             .map((e) => CleanIpItem.fromJson(e as Map<String, dynamic>))
             .toList(),
+        mtprotoProxies: loadedMt.isNotEmpty ? loadedMt : def.mtprotoProxies,
       );
     } catch (_) {
       return AppProxyConfig.defaults();
@@ -77,6 +82,7 @@ class ProxyBridge {
         'appTitle': config.appTitle,
         'brandHandle': config.brandHandle,
         'telegramChannelUrl': config.telegramChannelUrl,
+        'connectionMode': config.connectionMode,
         'port': config.localPort,
         'pin': config.adminPin,
         'voice': config.voiceGuidance,
@@ -88,6 +94,7 @@ class ProxyBridge {
         'fragmentMax': config.fragmentMax,
         'workers': config.workers.map((w) => w.toJson()).toList(),
         'ips': config.cleanIps.map((i) => i.toJson()).toList(),
+        'mtproto': config.mtprotoProxies.map((m) => m.toJson()).toList(),
       }),
     );
   }
@@ -110,9 +117,18 @@ class ProxyBridge {
     await _method.invokeMethod('stopProxy');
   }
 
-  Future<void> openTelegram(int port, String channelUrl) async {
-    await _method.invokeMethod('openTelegramWithSocks', {
-      'port': port,
+  Future<void> openTelegramWithProxy({
+    required String mode,
+    required int socksPort,
+    MtprotoProxyItem? mtproto,
+    required String channelUrl,
+  }) async {
+    await _method.invokeMethod('openTelegramWithProxy', {
+      'mode': mode,
+      'port': socksPort,
+      'server': mtproto?.server ?? '',
+      'proxyPort': mtproto?.port ?? 443,
+      'secret': mtproto?.secret ?? '',
       'channelUrl': channelUrl,
     });
   }
@@ -132,6 +148,33 @@ class ProxyBridge {
     });
     if (raw == null) return [];
     return (jsonDecode(raw) as List<dynamic>).cast<Map<String, dynamic>>();
+  }
+
+  Future<List<Map<String, dynamic>>> probeMtprotoProxies(List<MtprotoProxyItem> proxies) async {
+    final enabled = proxies.where((p) => p.enabled).map((p) => p.toJson()).toList();
+    if (enabled.isEmpty) return [];
+    final raw = await _method.invokeMethod<String>('probeMtprotoProxies', {
+      'proxiesJson': jsonEncode(enabled),
+    });
+    if (raw == null) return [];
+    return (jsonDecode(raw) as List<dynamic>).cast<Map<String, dynamic>>();
+  }
+
+  Future<List<MtprotoProxyItem>> syncProxiesFromWorker(AppProxyConfig config) async {
+    final worker = config.workers.where((w) => w.enabled).firstOrNull;
+    if (worker == null || worker.url.contains('example.workers.dev')) return [];
+    try {
+      final raw = await _method.invokeMethod<String>('syncProxiesFromWorker', {
+        'workerUrl': worker.url,
+        'ips': config.cleanIps.where((i) => i.enabled).map((i) => i.ip).toList(),
+      });
+      if (raw == null) return [];
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final list = decoded['proxies'] as List<dynamic>? ?? [];
+      return list.map((e) => MtprotoProxyItem.fromJson(e as Map<String, dynamic>)).toList();
+    } catch (_) {
+      return [];
+    }
   }
 
   Future<void> speakPersian(String text, {required bool enabled}) async {

@@ -92,6 +92,50 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
 
+                    "openTelegramWithProxy" -> {
+                        val mode = call.argument<String>("mode") ?: "socks5"
+                        val port = call.argument<Int>("port") ?: 10808
+                        val server = call.argument<String>("server") ?: ""
+                        val proxyPort = call.argument<Int>("proxyPort") ?: 443
+                        val secret = call.argument<String>("secret") ?: ""
+                        val channelUrl = call.argument<String>("channelUrl") ?: "https://t.me/saba_rasanehh"
+                        val domain = channelUrl
+                            .removePrefix("https://t.me/")
+                            .removePrefix("http://t.me/")
+                            .removePrefix("@")
+                            .trim('/')
+                            .ifEmpty { "saba_rasanehh" }
+
+                        val proxyUri = if (mode == "mtproto" && server.isNotEmpty() && secret.isNotEmpty()) {
+                            Uri.parse("tg://proxy?server=${Uri.encode(server)}&port=$proxyPort&secret=${Uri.encode(secret)}")
+                        } else {
+                            Uri.parse("tg://socks?server=127.0.0.1&port=$port")
+                        }
+                        val proxyIntent = Intent(Intent.ACTION_VIEW, proxyUri).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        try {
+                            startActivity(proxyIntent)
+                            Handler(Looper.getMainLooper()).postDelayed({
+                                try {
+                                    val channelUri = Uri.parse("tg://resolve?domain=$domain")
+                                    val channelIntent = Intent(Intent.ACTION_VIEW, channelUri).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    startActivity(channelIntent)
+                                } catch (_: Exception) {
+                                    val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/$domain")).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    startActivity(webIntent)
+                                }
+                            }, 900L)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("TELEGRAM_NOT_FOUND", "اپلیکیشن تلگرام روی گوشی پیدا نشد", e.message)
+                        }
+                    }
+
                     "openTelegramWithSocks" -> {
                         val port = call.argument<Int>("port") ?: 10808
                         val channelUrl = call.argument<String>("channelUrl") ?: "https://t.me/saba_rasanehh"
@@ -121,7 +165,7 @@ class MainActivity : FlutterActivity() {
                                     }
                                     startActivity(webIntent)
                                 }
-                            }, 750L)
+                            }, 900L)
                             result.success(true)
                         } catch (e: Exception) {
                             result.error("TELEGRAM_NOT_FOUND", "اپلیکیشن تلگرام روی گوشی پیدا نشد", e.message)
@@ -149,6 +193,23 @@ class MainActivity : FlutterActivity() {
                             val jsonArr = JSONArray()
                             results.forEach { jsonArr.put(it.toJson()) }
                             result.success(jsonArr.toString())
+                        }
+                    }
+
+                    "probeMtprotoProxies" -> {
+                        val proxiesJson = call.argument<String>("proxiesJson") ?: "[]"
+                        uiScope.launch {
+                            val resJson = CleanIpScanner.probeMtprotoBatch(proxiesJson)
+                            result.success(resJson)
+                        }
+                    }
+
+                    "syncProxiesFromWorker" -> {
+                        val workerUrl = call.argument<String>("workerUrl") ?: ""
+                        val ipsList = call.argument<List<String>>("ips") ?: emptyList()
+                        uiScope.launch {
+                            val resJson = CleanIpScanner.fetchWorkerProxies(workerUrl, ipsList)
+                            result.success(resJson)
                         }
                     }
 

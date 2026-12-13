@@ -15,8 +15,10 @@ class SeniorHomeScreen extends StatefulWidget {
 
 class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
   AppProxyConfig _config = AppProxyConfig.defaults();
-  String _state = 'disconnected'; // disconnected | connecting | connected | reconnecting
+  String _state = 'disconnected'; // disconnected | connecting | connected | reconnecting | error
   String _humanMessage = 'الان قطع است — برای وصل شدن دکمه زیر را بزنید';
+  String _activeTransport = 'mtproto'; // mtproto | socks5
+  MtprotoProxyItem? _activeMtproto;
   bool _batteryWarning = false;
   StreamSubscription<ProxyStatusEvent>? _sub;
 
@@ -37,10 +39,11 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
     }
     _sub = widget.bridge.statusStream.listen((event) {
       if (!mounted) return;
+      if (_activeTransport != 'socks5') return;
       final previous = _state;
       setState(() {
         _state = event.state;
-        _humanMessage = _translateHumanMessage(event.state, event.message);
+        _humanMessage = _translateHumanMessage(event.state, event.message, event.latencyMs);
       });
       if (previous != 'connected' && event.state == 'connected') {
         if (_config.hapticFeedback) HapticFeedback.heavyImpact();
@@ -49,14 +52,18 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
     });
   }
 
-  String _translateHumanMessage(String state, String raw) {
+  String _translateHumanMessage(String state, String raw, int latencyMs) {
     switch (state) {
       case 'connected':
-        return 'وصل شد! همه‌چیز آماده است و سرعت عالی است';
+        return latencyMs > 0
+            ? 'وصل شد! سرعت عالی و آماده است (پینگ $latencyMs میلی‌ثانیه)'
+            : 'وصل شد! همه‌چیز آماده است و سرعت عالی است';
       case 'connecting':
-        return 'لطفاً چند ثانیه صبر کنید، در حال پیدا کردن بهترین مسیر...';
+        return raw.isNotEmpty ? raw : 'لطفاً چند ثانیه صبر کنید، در حال بررسی بهترین مسیر...';
       case 'reconnecting':
         return 'در حال تقویت ارتباط، نگران نباشید...';
+      case 'error':
+        return raw.isNotEmpty ? raw : 'اتصال برقرار نشد — لطفاً تنظیمات را بررسی کنید';
       default:
         return 'الان قطع است — برای وصل شدن دکمه زیر را بزنید';
     }
@@ -64,20 +71,86 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
 
   Future<void> _toggleConnection() async {
     if (_config.hapticFeedback) HapticFeedback.mediumImpact();
-    if (_state == 'disconnected') {
-      setState(() {
-        _state = 'connecting';
-        _humanMessage = 'لطفاً چند ثانیه صبر کنید، در حال پیدا کردن بهترین مسیر...';
-      });
-      await widget.bridge.startProxy(_config);
-    } else {
+    if (_state == 'connected' || _state == 'connecting' || _state == 'reconnecting') {
       await widget.bridge.stopProxy();
       setState(() {
         _state = 'disconnected';
+        _activeMtproto = null;
         _humanMessage = 'الان قطع است — برای وصل شدن دکمه زیر را بزنید';
       });
       widget.bridge.speakPersian('اتصال قطع شد.', enabled: _config.voiceGuidance);
+      return;
     }
+
+    setState(() {
+      _state = 'connecting';
+      _activeMtproto = null;
+      _humanMessage = 'در حال پیدا کردن سریع‌ترین پروکسی برای خط شما...';
+    });
+
+    final mode = _config.connectionMode;
+    if (mode == 'smart' || mode == 'mtproto') {
+      // ۱. همگام‌سازی لیست تازه پروکسی‌ها از ورکر کلادفلر (اگر تنظیم شده باشد)
+      final synced = await widget.bridge.syncProxiesFromWorker(_config);
+      var candidates = List<MtprotoProxyItem>.from(_config.mtprotoProxies);
+      if (synced.isNotEmpty) {
+        final existingKeys = candidates.map((e) => '${e.server}:${e.port}').toSet();
+        for (final item in synced) {
+          if (!existingKeys.contains('${item.server}:${item.port}')) {
+            candidates.add(item);
+          }
+        }
+      }
+
+      // ۲. تست واقعی پینگ پروکسی‌های MTProto روی اینترنت فعلی گوشی
+      final probeResults = await widget.bridge.probeMtprotoProxies(candidates);
+      final best = probeResults.where((r) => r['reachable'] == true).firstOrNull;
+      if (!mounted) return;
+
+      if (best != null) {
+        final chosen = MtprotoProxyItem(
+          id: 'active_mtproto',
+          label: (best['label'] ?? best['server']).toString(),
+          server: best['server'].toString(),
+          port: (best['port'] as num).toInt(),
+          secret: best['secret'].toString(),
+        );
+        final ping = (best['latencyMs'] as num?)?.toInt() ?? 0;
+        setState(() {
+          _activeTransport = 'mtproto';
+          _activeMtproto = chosen;
+          _state = 'connected';
+          _humanMessage = 'وصل شد! پروکسی پرسرعت تلگرام آماده است (پینگ $ping میلی‌ثانیه)';
+        });
+        if (_config.hapticFeedback) HapticFeedback.heavyImpact();
+        widget.bridge.speakPersian('پروکسی پرسرعت آماده است. دکمه آبی تلگرام را بزنید.', enabled: _config.voiceGuidance);
+        return;
+      }
+
+      if (mode == 'mtproto') {
+        setState(() {
+          _state = 'error';
+          _humanMessage = 'پروکسی مستقیم در این لحظه پاسخ نداد؛ در تنظیمات لینک پروکسی جدید وارد کنید.';
+        });
+        return;
+      }
+    }
+
+    // ۳. مسیر پشتیبان یا حالت اختصاصی تونل کلادفلر SOCKS5
+    final activeWorker = _config.workers.where((w) => w.enabled).firstOrNull;
+    if (activeWorker == null || activeWorker.url.contains('example.workers.dev')) {
+      setState(() {
+        _state = 'error';
+        _humanMessage = 'پروکسی مستقیم پاسخ نداد و آدرس ورکر کلادفلر در تنظیمات ثبت نشده است.';
+      });
+      return;
+    }
+
+    setState(() {
+      _activeTransport = 'socks5';
+      _humanMessage = 'در حال اتصال از مسیر تونل کلادفلر...';
+    });
+    await widget.bridge.startProxy(_config);
   }
 
   Future<void> _openAdminDialog() async {
@@ -210,7 +283,6 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
                   ),
                 ),
 
-              // باکس وضعیت بزرگ با رنگ و آیکون واضح (قابل تشخیص برای همه)
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(20),
@@ -227,7 +299,7 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
                       _humanMessage,
                       textAlign: TextAlign.center,
                       style: TextStyle(
-                        fontSize: 21,
+                        fontSize: 20,
                         fontWeight: FontWeight.w800,
                         height: 1.5,
                         color: statusColor,
@@ -239,7 +311,6 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
 
               const Spacer(),
 
-              // دکمه اصلی دایره‌ای بسیار بزرگ
               GestureDetector(
                 onTap: _toggleConnection,
                 child: AnimatedContainer(
@@ -261,13 +332,13 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       Icon(
-                        _state == 'disconnected' ? Icons.power_settings_new_rounded : Icons.stop_rounded,
+                        isConnected || isConnecting ? Icons.stop_rounded : Icons.power_settings_new_rounded,
                         size: 72,
                         color: Colors.white,
                       ),
                       const SizedBox(height: 10),
                       Text(
-                        _state == 'disconnected' ? 'شروع اتصال' : 'قطع اتصال',
+                        isConnected || isConnecting ? 'قطع اتصال' : 'شروع اتصال',
                         style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800, color: Colors.white),
                       ),
                     ],
@@ -277,7 +348,6 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
 
               const Spacer(),
 
-              // دکمه بزرگ باز کردن تلگرام
               SizedBox(
                 width: double.infinity,
                 height: 76,
@@ -287,7 +357,12 @@ class _SeniorHomeScreenState extends State<SeniorHomeScreen> {
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
                   ),
                   onPressed: isConnected
-                      ? () => widget.bridge.openTelegram(_config.localPort, _config.telegramChannelUrl)
+                      ? () => widget.bridge.openTelegramWithProxy(
+                            mode: _activeTransport,
+                            socksPort: _config.localPort,
+                            mtproto: _activeMtproto,
+                            channelUrl: _config.telegramChannelUrl,
+                          )
                       : null,
                   icon: const Icon(Icons.send_rounded, size: 32),
                   label: const Text(

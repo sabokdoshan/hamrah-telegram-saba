@@ -23,13 +23,13 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
       icon: Icons.power_settings_new_rounded,
       color: Color(0xFF0F766E),
       title: '۱. دکمه بزرگ وسط صفحه را بزنید',
-      desc: 'برای وصل شدن فقط کافی است دکمه سبز بزرگ را یک بار لمس کنید و چند ثانیه صبر کنید.',
+      desc: 'برای وصل شدن فقط کافی است دکمه وسط صفحه را یک بار لمس کنید و چند ثانیه صبر کنید.',
     ),
     (
       icon: Icons.send_rounded,
       color: Color(0xFF0369A1),
       title: '۲. وارد تلگرام شوید',
-      desc: 'وقتی رنگ صفحه سبز شد، دکمه «باز کردن تلگرام» را بزنید تا همه‌چیز خودکار تنظیم شود.',
+      desc: 'وقتی رنگ صفحه سبز شد، دکمه «باز کردن تلگرام» را بزنید تا سریع‌ترین پروکسی روی تلگرام شما فعال شود.',
     ),
     (
       icon: Icons.battery_saver_rounded,
