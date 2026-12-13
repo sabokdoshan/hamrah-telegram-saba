@@ -93,13 +93,10 @@ jobs:
 
           cd _build_tmp
           flutter pub get
-          flutter build apk --release
+          flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/debug-info
 
       - name: Upload APK Artifact
-       
         uses: actions/upload-artifact@v4
         with:
           name: hamrah-telegram-saba-rasaneh-apk
-          path: |
-            _build_tmp/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-            _build_tmp/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+          path: _build_tmp/build/app/outputs/flutter-apk/app-arm*-release.apk
