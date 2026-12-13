@@ -95,8 +95,10 @@ jobs:
           flutter pub get
           flutter build apk --release
 
-      - name: Upload APK Artifact
+      -  - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: hamrah-telegram-saba-rasaneh-apk
-          path: _build_tmp/build/app/outputs/flutter-apk/app-release.apk
+          path: |
+            _build_tmp/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            _build_tmp/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
